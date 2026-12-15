@@ -45,6 +45,34 @@ Point any OpenAI SDK at it by changing one line (`base_url`) and your app gains 
 
 ---
 
+## 📸 Demo
+
+<div align="center">
+
+| Swagger UI — API Overview & Request Flow | Response Headers & OpenAI-Style Errors |
+|:---:|:---:|
+| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(656).png" width="430"/><br/><sub>Auto-generated OpenAPI 3.1 docs with the full request pipeline and curl quick start</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(657).png" width="430"/><br/><sub>Every <code>X-Gateway-*</code> response header plus the full error-code catalogue (401 → 503)</sub> |
+
+| Endpoint Catalogue — Data & Control Plane | `POST /v1/chat/completions` — Try It Out |
+|:---:|:---:|
+| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(658).png" width="430"/><br/><sub>Inference, API-key admin and usage analytics endpoints, all behind a single Authorize button</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(659).png" width="430"/><br/><sub>Pipeline, streaming and caching rules documented inline, with an auto-routed example request</sub> |
+
+| Grafana — Live Platform Overview | Grafana — Reliability, Spend & Cache |
+|:---:|:---:|
+| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(666).png" width="430"/><br/><sub>Requests/s, cache hit ratio, spend, fallbacks and rate-limit rejections, with P50/P95/P99 latency and gateway overhead</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(675).png" width="430"/><br/><sub>Circuit-breaker state, provider error rate, fallback frequency, token consumption, estimated spend and cache lookups</sub> |
+
+| Jaeger — Distributed Trace Search | Jaeger — Single Request Waterfall |
+|:---:|:---:|
+| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(669).png" width="430"/><br/><sub>Recent <code>llm-gateway</code> traces for <code>POST /v1/chat/completions</code> with latency scatter plot</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(671).png" width="430"/><br/><sub>One request broken into spans: HTTP receive, <code>provider.call</code> and HTTP send</sub> |
+
+| Prometheus — Per-Provider Throughput | Prometheus — Circuit Breaker State |
+|:---:|:---:|
+| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(673).png" width="430"/><br/><sub><code>rate(gateway_llm_requests_total[1m])</code> by provider, showing traffic shifting between <code>mock</code> and <code>mock-backup</code></sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(672).png" width="430"/><br/><sub><code>gateway_circuit_state</code> per provider as breakers trip and recover</sub> |
+
+</div>
+
+---
+
 ## 🏗️ Architecture
 
 ```mermaid
@@ -172,34 +200,6 @@ stateDiagram-v2
   HALF_OPEN --> CLOSED: probe succeeds
   HALF_OPEN --> OPEN: probe fails
 ```
-
----
-
-## 📸 Demo
-
-<div align="center">
-
-| Swagger UI — API Overview & Request Flow | Response Headers & OpenAI-Style Errors |
-|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(656).png" width="430"/><br/><sub>Auto-generated OpenAPI 3.1 docs with the full request pipeline and curl quick start</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(657).png" width="430"/><br/><sub>Every <code>X-Gateway-*</code> response header plus the full error-code catalogue (401 → 503)</sub> |
-
-| Endpoint Catalogue — Data & Control Plane | `POST /v1/chat/completions` — Try It Out |
-|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(658).png" width="430"/><br/><sub>Inference, API-key admin and usage analytics endpoints, all behind a single Authorize button</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(659).png" width="430"/><br/><sub>Pipeline, streaming and caching rules documented inline, with an auto-routed example request</sub> |
-
-| Grafana — Live Platform Overview | Grafana — Reliability, Spend & Cache |
-|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(666).png" width="430"/><br/><sub>Requests/s, cache hit ratio, spend, fallbacks and rate-limit rejections, with P50/P95/P99 latency and gateway overhead</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(675).png" width="430"/><br/><sub>Circuit-breaker state, provider error rate, fallback frequency, token consumption, estimated spend and cache lookups</sub> |
-
-| Jaeger — Distributed Trace Search | Jaeger — Single Request Waterfall |
-|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(669).png" width="430"/><br/><sub>Recent <code>llm-gateway</code> traces for <code>POST /v1/chat/completions</code> with latency scatter plot</sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(671).png" width="430"/><br/><sub>One request broken into spans: HTTP receive, <code>provider.call</code> and HTTP send</sub> |
-
-| Prometheus — Per-Provider Throughput | Prometheus — Circuit Breaker State |
-|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(673).png" width="430"/><br/><sub><code>rate(gateway_llm_requests_total[1m])</code> by provider, showing traffic shifting between <code>mock</code> and <code>mock-backup</code></sub> | <img src="https://raw.githubusercontent.com/Om20An00/LLM-Gateway-with-Fallback-Routing/2491c1071c68e888a1eee683a26372fcaae7b324/Demo%20Pics/Screenshot%20(672).png" width="430"/><br/><sub><code>gateway_circuit_state</code> per provider as breakers trip and recover</sub> |
-
-</div>
 
 ---
 
@@ -508,8 +508,6 @@ python -m scripts.benchmark    # throughput, overhead, limiter correctness, cach
 Measured results from a reference run are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Re-run the benchmark on your own machine and quote your own numbers. Sequence, state and ER diagrams plus the full design write-up live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
-
-
 
 ### Known limitations (deliberate scope)
 
