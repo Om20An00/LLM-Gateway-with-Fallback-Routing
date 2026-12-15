@@ -1,0 +1,2914 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Intelligent LLM Gateway",
+    "summary": "OpenAI-compatible LLM gateway with fallback routing, rate limiting, caching and observability.",
+    "description": "\n**A production-style LLM gateway**: one OpenAI-compatible endpoint in front of many model providers, with\nfallback routing, distributed rate limiting, caching, cost tracking and full observability.\n\n## Quick start\n```bash\ncurl http://localhost:8000/v1/chat/completions \\\n  -H \"Authorization: Bearer sk-gw-demo-key\" -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}],\"temperature\":0}'\n```\nClick **Authorize** (top right) and paste `sk-gw-demo-key` to use *Try it out* on every endpoint below.\nAdmin endpoints need the admin key (`sk-gw-admin-change-me` locally).\n\nWorks with the OpenAI SDKs unchanged \u2014 set `base_url=\"http://localhost:8000/v1\"` and use a gateway key.\n\n## How a request flows\n`auth \u2192 route \u2192 RPM limit \u2192 cache \u2192 budget \u2192 TPM reservation \u2192 provider call (retry \u25b8 circuit breaker) \u2192 fallback \u2192 normalise \u2192 usage & cost`\n\n| Concern | Behaviour |\n|---|---|\n| **Routing** | Aliases (`auto`, `gateway-fast`, `gateway-smart`, `gateway-cheap`, `gateway-latency`, custom) resolve to an ordered provider chain by *priority*, *cost*, *latency* or *prompt complexity*. `provider/model` pins a target (no fallback). |\n| **Reliability** | Per-provider exponential backoff + jitter, then a CLOSED \u2192 OPEN \u2192 HALF-OPEN circuit breaker, then fallback to the next provider. Client errors (400/422) are never retried. |\n| **Streaming** | SSE. Pre-first-token failures fall back transparently; after the first token the gateway never switches provider (no spliced answers). |\n| **Rate limits** | Token bucket per API key for requests/min and tokens/min, atomic in Redis (Lua). Configurable burst. |\n| **Caching** | Exact-match, TTL, per-key scoped, deterministic requests only (`temperature \u2264 0` by default). |\n| **Cost** | Provider-reported (or estimated) tokens \u00d7 price table; monthly budget per key enforced with HTTP 402. |\n| **Observability** | Prometheus `/metrics`, OpenTelemetry traces, JSON logs with `X-Request-ID`. |\n\n## Response headers\n`X-Request-ID` \u00b7 `X-Cache` \u00b7 `X-Gateway-Provider` \u00b7 `X-Gateway-Model` \u00b7 `X-Gateway-Policy` \u00b7 `X-Gateway-Fallback` \u00b7\n`X-Gateway-Attempts` \u00b7 `X-Gateway-Overhead-Ms` \u00b7 `X-Gateway-Cost-USD` \u00b7 `X-RateLimit-{Limit,Remaining}-{Requests,Tokens}` \u00b7 `Retry-After` (429/503)\n\n## Errors\nAll errors use the OpenAI envelope `{\"error\": {\"message\", \"type\", \"code\", \"param\", \"request_id\", \"details\"}}`.\n\n| HTTP | `code` | Meaning |\n|---|---|---|\n| 401 | `missing_api_key` / `invalid_api_key` | Authentication failed |\n| 402 | `budget_exceeded` | Monthly budget used up |\n| 403 | `model_not_allowed` / `admin_required` | Authorisation failed |\n| 404 | `model_not_found` | Unknown alias / model |\n| 413 | `request_too_large` | Prompt exceeds the key's token-bucket capacity |\n| 422 | `validation_error` | Malformed request |\n| 429 | `rate_limit_exceeded` | RPM/TPM exceeded \u2014 see `Retry-After` |\n| 502 | `all_providers_failed` | Whole fallback chain failed |\n| 503 | `providers_unavailable` | All circuits open \u2014 see `Retry-After` |\n",
+    "contact": {
+      "name": "LLM Gateway",
+      "url": "https://github.com/your-username/llm-gateway"
+    },
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/chat/completions": {
+      "post": {
+        "tags": [
+          "Inference"
+        ],
+        "summary": "Create a chat completion",
+        "description": "Drop-in replacement for OpenAI's `POST /v1/chat/completions`.\n\n**Request pipeline:** authenticate \u2192 resolve route \u2192 RPM check \u2192 cache lookup \u2192 budget check \u2192 TPM reservation \u2192 provider call with *retry + exponential backoff + circuit breaker* \u2192 *fallback* to the next provider \u2192 normalise response \u2192 account tokens & cost.\n\n**Streaming:** set `stream: true` to receive `text/event-stream`. Failures *before* the first token fall back transparently; once a token has been sent the gateway never switches provider, and a mid-stream failure is reported as an `error` event followed by `[DONE]`.\n\n**Caching:** requests with `temperature \u2264 CACHE_MAX_TEMPERATURE` (default 0) are cached per API key. Send `Cache-Control: no-cache` to bypass.",
+        "operationId": "create_chat_completion_v1_chat_completions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatCompletionRequest"
+              },
+              "examples": {
+                "auto": {
+                  "summary": "Auto-routed (simple vs complex)",
+                  "description": "The gateway classifies the prompt and picks the fast or smart fallback chain.",
+                  "value": {
+                    "model": "auto",
+                    "temperature": 0,
+                    "max_tokens": 128,
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Classify the sentiment of: 'I love this product!'"
+                      }
+                    ]
+                  }
+                },
+                "smart": {
+                  "summary": "Reasoning task \u2192 smart chain",
+                  "value": {
+                    "model": "gateway-smart",
+                    "temperature": 0,
+                    "max_tokens": 400,
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Analyze the trade-offs between a token bucket and a sliding-window rate limiter."
+                      }
+                    ]
+                  }
+                },
+                "cheap": {
+                  "summary": "Cost-optimised routing",
+                  "value": {
+                    "model": "gateway-cheap",
+                    "temperature": 0,
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Give me three names for a coffee shop."
+                      }
+                    ]
+                  }
+                },
+                "stream": {
+                  "summary": "Streaming (SSE)",
+                  "value": {
+                    "model": "gateway-fast",
+                    "stream": true,
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a haiku about distributed systems."
+                      }
+                    ]
+                  }
+                },
+                "pinned": {
+                  "summary": "Pinned provider (no fallback)",
+                  "value": {
+                    "model": "mock/mock-small",
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Hello!"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Completion (JSON) or an SSE stream when `stream=true`.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Correlation id (also in logs and traces). Send your own to propagate it.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Cache": {
+                "description": "`HIT`, `MISS` or `BYPASS`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Gateway-Provider": {
+                "description": "Provider that served the request.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Gateway-Model": {
+                "description": "Model that served the request.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Gateway-Fallback": {
+                "description": "`true` if a fallback provider was used.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Gateway-Attempts": {
+                "description": "Upstream attempts (retries + fallbacks).",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Gateway-Overhead-Ms": {
+                "description": "Time spent inside the gateway, excluding provider time.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Gateway-Cost-USD": {
+                "description": "Estimated request cost.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-RateLimit-Remaining-Requests": {
+                "description": "Requests left in the bucket.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-RateLimit-Remaining-Tokens": {
+                "description": "Tokens left in the bucket.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatCompletionResponse"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1,\"total_tokens\":10},\"gateway\":{\"provider\":\"mock\",\"cache\":\"MISS\"}}\n\ndata: [DONE]\n\n"
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Monthly budget exhausted (`budget_exceeded`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Key not allowed to use this model (`model_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown model/alias (`model_not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request exceeds the key's per-minute token capacity (`request_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "RPM/TPM limit exceeded. Honour `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Every provider in the fallback chain failed (`all_providers_failed`); `details` lists each failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "All candidate circuits are open (`providers_unavailable`).",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "tags": [
+          "Inference"
+        ],
+        "summary": "List routing aliases and models",
+        "description": "Aliases are routing policies (with fallback). Concrete models can be addressed as `provider/model`.",
+        "operationId": "list_models_v1_models_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/usage": {
+      "get": {
+        "tags": [
+          "Inference"
+        ],
+        "summary": "My usage this month",
+        "description": "Self-service month-to-date usage, spend and remaining budget for the calling API key.",
+        "operationId": "my_usage_v1_usage_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyUsage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/api-keys": {
+      "get": {
+        "tags": [
+          "Admin \u00b7 API keys"
+        ],
+        "summary": "List API keys",
+        "operationId": "list_keys_admin_api_keys_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ApiKeyOut"
+                  },
+                  "type": "array",
+                  "title": "Response List Keys Admin Api Keys Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Admin \u00b7 API keys"
+        ],
+        "summary": "Create an API key",
+        "description": "Returns the plaintext key **once**; only a SHA-256 hash is stored. Limits are enforced by a Redis token bucket.",
+        "operationId": "create_key_admin_api_keys_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiKeyCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyCreated"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/api-keys/{key_id}": {
+      "delete": {
+        "tags": [
+          "Admin \u00b7 API keys"
+        ],
+        "summary": "Revoke an API key",
+        "operationId": "revoke_key_admin_api_keys__key_id__delete",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "key_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Key Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/usage": {
+      "get": {
+        "tags": [
+          "Admin \u00b7 Usage"
+        ],
+        "summary": "Token, cost and cache analytics",
+        "description": "Aggregated from `usage_logs`. Filter by key and time window; grouped by provider, model and API key.",
+        "operationId": "usage_report_admin_usage_get",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "api_key_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restrict to one API key.",
+              "title": "Api Key Id"
+            },
+            "description": "Restrict to one API key."
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 365,
+              "minimum": 1,
+              "description": "Look-back window in days.",
+              "default": 30,
+              "title": "Days"
+            },
+            "description": "Look-back window in days."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageReport"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/providers": {
+      "get": {
+        "tags": [
+          "Admin \u00b7 Providers"
+        ],
+        "summary": "Provider health",
+        "description": "Enabled providers with circuit-breaker state, EWMA latency and (for mocks) injected faults.",
+        "operationId": "list_providers_admin_providers_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ProviderStatus"
+                  },
+                  "type": "array",
+                  "title": "Response List Providers Admin Providers Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/providers/{name}/circuit/reset": {
+      "post": {
+        "tags": [
+          "Admin \u00b7 Providers"
+        ],
+        "summary": "Force a circuit breaker closed",
+        "operationId": "reset_circuit_admin_providers__name__circuit_reset_post",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown provider.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/providers/{name}/chaos": {
+      "put": {
+        "tags": [
+          "Admin \u00b7 Providers"
+        ],
+        "summary": "Inject faults into a mock provider",
+        "description": "Chaos engineering for demos and tests: take a mock provider down, add latency or random failures and watch retries, circuit breakers and fallback react. Send `{}` to restore normal behaviour.",
+        "operationId": "set_chaos_admin_providers__name__chaos_put",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChaosConfig"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown provider.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Only mock providers support chaos.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/routing-policies": {
+      "get": {
+        "tags": [
+          "Admin \u00b7 Routing"
+        ],
+        "summary": "List routing policies",
+        "operationId": "list_policies_admin_routing_policies_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RoutingPolicyOut"
+                  },
+                  "type": "array",
+                  "title": "Response List Policies Admin Routing Policies Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Admin \u00b7 Routing"
+        ],
+        "summary": "Create a routing policy",
+        "description": "A policy becomes a model alias immediately (use its `name` as `model`). Targets whose provider isn't enabled are skipped at request time.",
+        "operationId": "create_policy_admin_routing_policies_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutingPolicyIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingPolicyOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name already exists.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/routing-policies/{name}": {
+      "put": {
+        "tags": [
+          "Admin \u00b7 Routing"
+        ],
+        "summary": "Update a routing policy",
+        "operationId": "update_policy_admin_routing_policies__name__put",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutingPolicyIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingPolicyOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Admin \u00b7 Routing"
+        ],
+        "summary": "Delete a routing policy",
+        "operationId": "delete_policy_admin_routing_policies__name__delete",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/cache/invalidate": {
+      "post": {
+        "tags": [
+          "Admin \u00b7 Cache"
+        ],
+        "summary": "Invalidate cached responses",
+        "description": "Drop all cached completions, or only those of one API key.",
+        "operationId": "invalidate_cache_admin_cache_invalidate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CacheInvalidate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CacheInvalidated"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin key required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Liveness probe",
+        "description": "Returns 200 while the process is up. Does not touch dependencies.",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Readiness probe",
+        "description": "200 only if the database and shared store respond and at least one provider is enabled; otherwise 503.",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Prometheus metrics",
+        "operationId": "metrics_metrics_get",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition format.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiKeyCreate": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "owner_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Email",
+            "description": "Optional owner; creates a user record if new."
+          },
+          "rpm_limit": {
+            "type": "integer",
+            "maximum": 100000.0,
+            "minimum": 1.0,
+            "title": "Rpm Limit",
+            "description": "Sustained requests per minute.",
+            "default": 30
+          },
+          "tpm_limit": {
+            "type": "integer",
+            "maximum": 100000000.0,
+            "minimum": 1.0,
+            "title": "Tpm Limit",
+            "description": "Sustained tokens per minute (prompt + completion).",
+            "default": 10000
+          },
+          "burst_multiplier": {
+            "type": "number",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Burst Multiplier",
+            "description": "Bucket capacity = limit \u00d7 multiplier.",
+            "default": 1.0
+          },
+          "monthly_budget_usd": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monthly Budget Usd",
+            "description": "Hard monthly spend cap. `null` = unlimited."
+          },
+          "allowed_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Models",
+            "description": "Glob patterns of permitted `model` values. `null` = all."
+          },
+          "is_admin": {
+            "type": "boolean",
+            "title": "Is Admin",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "ApiKeyCreate",
+        "examples": [
+          {
+            "allowed_models": [
+              "gateway-*",
+              "auto"
+            ],
+            "burst_multiplier": 2.0,
+            "monthly_budget_usd": 25.0,
+            "name": "mobile-app-prod",
+            "owner_email": "dev@example.com",
+            "rpm_limit": 60,
+            "tpm_limit": 20000
+          }
+        ]
+      },
+      "ApiKeyCreated": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "key_prefix": {
+            "type": "string",
+            "title": "Key Prefix"
+          },
+          "rpm_limit": {
+            "type": "integer",
+            "title": "Rpm Limit"
+          },
+          "tpm_limit": {
+            "type": "integer",
+            "title": "Tpm Limit"
+          },
+          "burst_multiplier": {
+            "type": "number",
+            "title": "Burst Multiplier"
+          },
+          "monthly_budget_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monthly Budget Usd"
+          },
+          "allowed_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Models"
+          },
+          "is_admin": {
+            "type": "boolean",
+            "title": "Is Admin"
+          },
+          "is_active": {
+            "type": "boolean",
+            "title": "Is Active"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          },
+          "api_key": {
+            "type": "string",
+            "title": "Api Key",
+            "description": "The plaintext key. **Shown exactly once** \u2014 only its hash is stored."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "key_prefix",
+          "rpm_limit",
+          "tpm_limit",
+          "burst_multiplier",
+          "monthly_budget_usd",
+          "allowed_models",
+          "is_admin",
+          "is_active",
+          "created_at",
+          "last_used_at",
+          "api_key"
+        ],
+        "title": "ApiKeyCreated"
+      },
+      "ApiKeyOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "key_prefix": {
+            "type": "string",
+            "title": "Key Prefix"
+          },
+          "rpm_limit": {
+            "type": "integer",
+            "title": "Rpm Limit"
+          },
+          "tpm_limit": {
+            "type": "integer",
+            "title": "Tpm Limit"
+          },
+          "burst_multiplier": {
+            "type": "number",
+            "title": "Burst Multiplier"
+          },
+          "monthly_budget_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monthly Budget Usd"
+          },
+          "allowed_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Models"
+          },
+          "is_admin": {
+            "type": "boolean",
+            "title": "Is Admin"
+          },
+          "is_active": {
+            "type": "boolean",
+            "title": "Is Active"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "key_prefix",
+          "rpm_limit",
+          "tpm_limit",
+          "burst_multiplier",
+          "monthly_budget_usd",
+          "allowed_models",
+          "is_admin",
+          "is_active",
+          "created_at",
+          "last_used_at"
+        ],
+        "title": "ApiKeyOut"
+      },
+      "CacheInvalidate": {
+        "properties": {
+          "api_key_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key Id",
+            "description": "Only drop this key's entries. `null` = flush everything."
+          }
+        },
+        "type": "object",
+        "title": "CacheInvalidate"
+      },
+      "CacheInvalidated": {
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "title": "Deleted"
+          }
+        },
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "title": "CacheInvalidated"
+      },
+      "ChaosConfig": {
+        "properties": {
+          "down": {
+            "type": "boolean",
+            "title": "Down",
+            "description": "Every call fails immediately.",
+            "default": false
+          },
+          "failure_rate": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Failure Rate",
+            "description": "Probability a call fails before the first token.",
+            "default": 0.0
+          },
+          "midstream_failure_rate": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Midstream Failure Rate",
+            "description": "Probability a *stream* dies after a few tokens.",
+            "default": 0.0
+          },
+          "extra_latency_ms": {
+            "type": "integer",
+            "maximum": 60000.0,
+            "minimum": 0.0,
+            "title": "Extra Latency Ms",
+            "default": 0
+          },
+          "error_status": {
+            "type": "integer",
+            "maximum": 599.0,
+            "minimum": 400.0,
+            "title": "Error Status",
+            "description": "HTTP status the simulated failure reports.",
+            "default": 503
+          }
+        },
+        "type": "object",
+        "title": "ChaosConfig",
+        "description": "Failure injection for the built-in mock providers (demos & resilience tests).",
+        "examples": [
+          {
+            "down": true
+          },
+          {
+            "extra_latency_ms": 200,
+            "failure_rate": 0.5
+          }
+        ]
+      },
+      "ChatCompletionRequest": {
+        "properties": {
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "A **routing alias** (`auto`, `gateway-fast`, `gateway-smart`, `gateway-cheap`, `gateway-latency`, or any custom policy), a **bare model name** (`gpt-4o-mini`) or a **pinned target** (`provider/model`, e.g. `mock/mock-small`). Aliases and bare names get automatic fallback; pinned targets do not. See `GET /v1/models`.",
+            "examples": [
+              "auto"
+            ]
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Messages",
+            "description": "Conversation so far."
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 2.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature",
+            "description": "Sampling temperature. Responses are cached only when \u2264 `CACHE_MAX_TEMPERATURE` (default 0)."
+          },
+          "top_p": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top P"
+          },
+          "max_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 32768.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Tokens",
+            "description": "Upper bound on generated tokens."
+          },
+          "stop": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop",
+            "description": "Stop sequence(s)."
+          },
+          "stream": {
+            "type": "boolean",
+            "title": "Stream",
+            "description": "Return the answer as Server-Sent Events (`text/event-stream`).",
+            "default": false
+          },
+          "n": {
+            "type": "integer",
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "title": "N",
+            "description": "Only `1` is supported.",
+            "default": 1
+          },
+          "user": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User",
+            "description": "Opaque end-user identifier (accepted for compatibility)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "model",
+          "messages"
+        ],
+        "title": "ChatCompletionRequest",
+        "description": "OpenAI-compatible chat completion request.",
+        "examples": [
+          {
+            "max_tokens": 128,
+            "messages": [
+              {
+                "content": "You are a concise assistant.",
+                "role": "system"
+              },
+              {
+                "content": "Explain what a circuit breaker does in one sentence.",
+                "role": "user"
+              }
+            ],
+            "model": "auto",
+            "temperature": 0
+          }
+        ]
+      },
+      "ChatCompletionResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "examples": [
+              "chatcmpl-3f2a9c"
+            ]
+          },
+          "object": {
+            "type": "string",
+            "const": "chat.completion",
+            "title": "Object",
+            "default": "chat.completion"
+          },
+          "created": {
+            "type": "integer",
+            "title": "Created"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "Model that actually served the request."
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/Choice"
+            },
+            "type": "array",
+            "title": "Choices"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/UsageInfo"
+          },
+          "gateway": {
+            "$ref": "#/components/schemas/GatewayMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "gateway"
+        ],
+        "title": "ChatCompletionResponse"
+      },
+      "ChatMessage": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "system",
+              "user",
+              "assistant"
+            ],
+            "title": "Role",
+            "description": "Author of the message."
+          },
+          "content": {
+            "type": "string",
+            "title": "Content",
+            "description": "Message text. A list of `{type: text, text: ...}` parts is also accepted."
+          }
+        },
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "ChatMessage"
+      },
+      "Choice": {
+        "properties": {
+          "index": {
+            "type": "integer",
+            "title": "Index",
+            "default": 0
+          },
+          "message": {
+            "$ref": "#/components/schemas/ChoiceMessage"
+          },
+          "finish_reason": {
+            "type": "string",
+            "title": "Finish Reason",
+            "examples": [
+              "stop"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "finish_reason"
+        ],
+        "title": "Choice"
+      },
+      "ChoiceMessage": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "const": "assistant",
+            "title": "Role",
+            "default": "assistant"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "title": "ChoiceMessage"
+      },
+      "CircuitStatus": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "closed",
+              "half_open",
+              "open"
+            ],
+            "title": "State"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "title": "Consecutive Failures"
+          },
+          "failure_threshold": {
+            "type": "integer",
+            "title": "Failure Threshold"
+          },
+          "retry_in_s": {
+            "type": "number",
+            "title": "Retry In S",
+            "description": "Seconds until an OPEN circuit allows a probe."
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "consecutive_failures",
+          "failure_threshold",
+          "retry_in_s"
+        ],
+        "title": "CircuitStatus"
+      },
+      "ErrorDetail": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "description": "Human-readable description of what went wrong."
+          },
+          "type": {
+            "type": "string",
+            "title": "Type",
+            "description": "Error category.",
+            "examples": [
+              "invalid_request_error"
+            ]
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code",
+            "description": "Stable machine-readable error code.",
+            "examples": [
+              "model_not_found"
+            ]
+          },
+          "param": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Param",
+            "description": "Offending request parameter, when applicable."
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id",
+            "description": "Correlates with `X-Request-ID` and server logs."
+          },
+          "details": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Details",
+            "description": "Extra diagnostics (e.g. per-provider failure list)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "type"
+        ],
+        "title": "ErrorDetail"
+      },
+      "ErrorResponse": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "ErrorResponse"
+      },
+      "GatewayMeta": {
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "title": "Request Id"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy",
+            "description": "Routing policy that was applied."
+          },
+          "strategy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strategy",
+            "description": "priority | cheapest | latency | auto | pinned"
+          },
+          "route_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Route Reason",
+            "description": "Why this route was chosen (useful for debugging `auto`)."
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "cache": {
+            "type": "string",
+            "enum": [
+              "HIT",
+              "MISS",
+              "BYPASS"
+            ],
+            "title": "Cache"
+          },
+          "fallback_used": {
+            "type": "boolean",
+            "title": "Fallback Used"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "description": "Upstream attempts made (retries + fallbacks)."
+          },
+          "failed_providers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Failed Providers"
+          },
+          "latency_ms": {
+            "type": "number",
+            "title": "Latency Ms"
+          },
+          "overhead_ms": {
+            "type": "number",
+            "title": "Overhead Ms",
+            "description": "Time spent in the gateway itself, excluding provider time."
+          },
+          "cost_usd": {
+            "type": "number",
+            "title": "Cost Usd",
+            "description": "Estimated cost of this request in USD."
+          }
+        },
+        "type": "object",
+        "required": [
+          "request_id",
+          "policy",
+          "strategy",
+          "route_reason",
+          "provider",
+          "model",
+          "cache",
+          "fallback_used",
+          "attempts",
+          "latency_ms",
+          "overhead_ms",
+          "cost_usd"
+        ],
+        "title": "GatewayMeta",
+        "description": "Gateway extension: how the request was routed, cached and billed."
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "Health": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": "ok"
+          }
+        },
+        "type": "object",
+        "title": "Health"
+      },
+      "KeyUsage": {
+        "properties": {
+          "api_key_id": {
+            "type": "integer",
+            "title": "Api Key Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "rpm_limit": {
+            "type": "integer",
+            "title": "Rpm Limit"
+          },
+          "tpm_limit": {
+            "type": "integer",
+            "title": "Tpm Limit"
+          },
+          "month": {
+            "type": "string",
+            "title": "Month"
+          },
+          "requests_this_month": {
+            "type": "integer",
+            "title": "Requests This Month"
+          },
+          "tokens_this_month": {
+            "type": "integer",
+            "title": "Tokens This Month"
+          },
+          "spend_this_month_usd": {
+            "type": "number",
+            "title": "Spend This Month Usd"
+          },
+          "monthly_budget_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monthly Budget Usd"
+          },
+          "budget_remaining_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Budget Remaining Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "api_key_id",
+          "name",
+          "rpm_limit",
+          "tpm_limit",
+          "month",
+          "requests_this_month",
+          "tokens_this_month",
+          "spend_this_month_usd",
+          "monthly_budget_usd",
+          "budget_remaining_usd"
+        ],
+        "title": "KeyUsage"
+      },
+      "ModelCard": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "object": {
+            "type": "string",
+            "const": "model",
+            "title": "Object",
+            "default": "model"
+          },
+          "created": {
+            "type": "integer",
+            "title": "Created",
+            "default": 0
+          },
+          "owned_by": {
+            "type": "string",
+            "title": "Owned By"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "alias",
+              "model"
+            ],
+            "title": "Kind",
+            "description": "`alias` = routing policy, `model` = concrete provider model.",
+            "default": "model"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "pricing_per_1m_tokens": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "number"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pricing Per 1M Tokens",
+            "description": "USD per 1M input/output tokens."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "owned_by"
+        ],
+        "title": "ModelCard"
+      },
+      "ModelList": {
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "list",
+            "title": "Object",
+            "default": "list"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ModelCard"
+            },
+            "type": "array",
+            "title": "Data"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "ModelList"
+      },
+      "ProviderModel": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "input_per_1m": {
+            "type": "number",
+            "title": "Input Per 1M"
+          },
+          "output_per_1m": {
+            "type": "number",
+            "title": "Output Per 1M"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "input_per_1m",
+          "output_per_1m"
+        ],
+        "title": "ProviderModel"
+      },
+      "ProviderStatus": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "default_model": {
+            "type": "string",
+            "title": "Default Model"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderModel"
+            },
+            "type": "array",
+            "title": "Models"
+          },
+          "circuit": {
+            "$ref": "#/components/schemas/CircuitStatus"
+          },
+          "latency_ewma_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ewma Ms"
+          },
+          "chaos": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChaosConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "default_model",
+          "models",
+          "circuit",
+          "latency_ewma_ms"
+        ],
+        "title": "ProviderStatus"
+      },
+      "Readiness": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "database": {
+            "type": "boolean",
+            "title": "Database"
+          },
+          "store": {
+            "type": "string",
+            "title": "Store"
+          },
+          "store_ok": {
+            "type": "boolean",
+            "title": "Store Ok"
+          },
+          "providers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Providers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "database",
+          "store",
+          "store_ok",
+          "providers"
+        ],
+        "title": "Readiness"
+      },
+      "RoutingPolicyIn": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._-]+$",
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "priority",
+              "cheapest",
+              "latency",
+              "auto"
+            ],
+            "title": "Strategy",
+            "description": "`priority` \u2013 try targets in order \u00b7 `cheapest` \u2013 sort by estimated cost \u00b7 `latency` \u2013 sort by observed EWMA latency \u00b7 `auto` \u2013 classify the prompt and delegate to `options.simple` / `options.complex` policies.",
+            "default": "priority"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/TargetSpec"
+            },
+            "type": "array",
+            "title": "Targets",
+            "description": "Ordered fallback chain (unused for `auto`)."
+          },
+          "options": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Options",
+            "description": "Strategy options, e.g. `{simple: gateway-fast, complex: gateway-smart}`."
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "RoutingPolicyIn",
+        "examples": [
+          {
+            "description": "Prefer free local inference, fall back to cheap cloud models.",
+            "name": "support-bot",
+            "strategy": "priority",
+            "targets": [
+              {
+                "model": "default",
+                "provider": "ollama"
+              },
+              {
+                "model": "llama-3.1-8b-instant",
+                "provider": "groq"
+              },
+              {
+                "model": "gpt-4o-mini",
+                "provider": "openai"
+              }
+            ]
+          }
+        ]
+      },
+      "RoutingPolicyOut": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._-]+$",
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "priority",
+              "cheapest",
+              "latency",
+              "auto"
+            ],
+            "title": "Strategy",
+            "description": "`priority` \u2013 try targets in order \u00b7 `cheapest` \u2013 sort by estimated cost \u00b7 `latency` \u2013 sort by observed EWMA latency \u00b7 `auto` \u2013 classify the prompt and delegate to `options.simple` / `options.complex` policies.",
+            "default": "priority"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/TargetSpec"
+            },
+            "type": "array",
+            "title": "Targets",
+            "description": "Ordered fallback chain (unused for `auto`)."
+          },
+          "options": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Options",
+            "description": "Strategy options, e.g. `{simple: gateway-fast, complex: gateway-smart}`."
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "id",
+          "updated_at"
+        ],
+        "title": "RoutingPolicyOut",
+        "examples": [
+          {
+            "description": "Prefer free local inference, fall back to cheap cloud models.",
+            "name": "support-bot",
+            "strategy": "priority",
+            "targets": [
+              {
+                "model": "default",
+                "provider": "ollama"
+              },
+              {
+                "model": "llama-3.1-8b-instant",
+                "provider": "groq"
+              },
+              {
+                "model": "gpt-4o-mini",
+                "provider": "openai"
+              }
+            ]
+          }
+        ]
+      },
+      "TargetSpec": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "openai",
+              "anthropic",
+              "groq",
+              "ollama",
+              "mock",
+              "mock-backup"
+            ],
+            "title": "Provider"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "Model id, or `default` for the provider's default model.",
+            "examples": [
+              "gpt-4o-mini"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "provider",
+          "model"
+        ],
+        "title": "TargetSpec"
+      },
+      "UsageBreakdown": {
+        "properties": {
+          "requests": {
+            "type": "integer",
+            "title": "Requests"
+          },
+          "successes": {
+            "type": "integer",
+            "title": "Successes"
+          },
+          "errors": {
+            "type": "integer",
+            "title": "Errors"
+          },
+          "cache_hits": {
+            "type": "integer",
+            "title": "Cache Hits"
+          },
+          "fallbacks": {
+            "type": "integer",
+            "title": "Fallbacks"
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "title": "Prompt Tokens"
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "title": "Completion Tokens"
+          },
+          "cost_usd": {
+            "type": "number",
+            "title": "Cost Usd"
+          },
+          "avg_latency_ms": {
+            "type": "number",
+            "title": "Avg Latency Ms"
+          },
+          "key": {
+            "type": "string",
+            "title": "Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "requests",
+          "successes",
+          "errors",
+          "cache_hits",
+          "fallbacks",
+          "prompt_tokens",
+          "completion_tokens",
+          "cost_usd",
+          "avg_latency_ms",
+          "key"
+        ],
+        "title": "UsageBreakdown"
+      },
+      "UsageInfo": {
+        "properties": {
+          "prompt_tokens": {
+            "type": "integer",
+            "title": "Prompt Tokens"
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "title": "Completion Tokens"
+          },
+          "total_tokens": {
+            "type": "integer",
+            "title": "Total Tokens"
+          },
+          "estimated": {
+            "type": "boolean",
+            "title": "Estimated",
+            "description": "True when the provider did not report usage and the gateway estimated it.",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens"
+        ],
+        "title": "UsageInfo"
+      },
+      "UsageReport": {
+        "properties": {
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Since"
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Until"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UsageTotals"
+          },
+          "by_provider": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdown"
+            },
+            "type": "array",
+            "title": "By Provider"
+          },
+          "by_model": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdown"
+            },
+            "type": "array",
+            "title": "By Model"
+          },
+          "by_api_key": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdown"
+            },
+            "type": "array",
+            "title": "By Api Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "since",
+          "until",
+          "totals",
+          "by_provider",
+          "by_model",
+          "by_api_key"
+        ],
+        "title": "UsageReport"
+      },
+      "UsageTotals": {
+        "properties": {
+          "requests": {
+            "type": "integer",
+            "title": "Requests"
+          },
+          "successes": {
+            "type": "integer",
+            "title": "Successes"
+          },
+          "errors": {
+            "type": "integer",
+            "title": "Errors"
+          },
+          "cache_hits": {
+            "type": "integer",
+            "title": "Cache Hits"
+          },
+          "fallbacks": {
+            "type": "integer",
+            "title": "Fallbacks"
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "title": "Prompt Tokens"
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "title": "Completion Tokens"
+          },
+          "cost_usd": {
+            "type": "number",
+            "title": "Cost Usd"
+          },
+          "avg_latency_ms": {
+            "type": "number",
+            "title": "Avg Latency Ms"
+          }
+        },
+        "type": "object",
+        "required": [
+          "requests",
+          "successes",
+          "errors",
+          "cache_hits",
+          "fallbacks",
+          "prompt_tokens",
+          "completion_tokens",
+          "cost_usd",
+          "avg_latency_ms"
+        ],
+        "title": "UsageTotals"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    },
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "description": "Send your gateway key as `Authorization: Bearer <key>`. Local demo key: `sk-gw-demo-key`; local admin key: `sk-gw-admin-change-me` (change both in `.env` for anything non-local).",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Inference",
+      "description": "OpenAI-compatible data plane: chat completions (JSON & SSE), model catalogue, self-service usage."
+    },
+    {
+      "name": "Admin \u00b7 API keys",
+      "description": "Create, list and revoke gateway keys with per-key RPM/TPM, burst, budget and model allow-list."
+    },
+    {
+      "name": "Admin \u00b7 Usage",
+      "description": "Token, cost, cache and fallback analytics from `usage_logs`."
+    },
+    {
+      "name": "Admin \u00b7 Providers",
+      "description": "Provider health, circuit-breaker control and chaos (fault) injection for resilience demos."
+    },
+    {
+      "name": "Admin \u00b7 Routing",
+      "description": "CRUD for routing policies (priority / cheapest / latency / auto). Policies are live model aliases."
+    },
+    {
+      "name": "Admin \u00b7 Cache",
+      "description": "Explicit cache invalidation."
+    },
+    {
+      "name": "Operations",
+      "description": "Liveness, readiness and Prometheus scrape endpoints."
+    }
+  ]
+}
